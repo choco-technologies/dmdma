@@ -25,7 +25,13 @@
  * The end of a transfer is read from the owner bits of the descriptors: the GDMA clears the owner bit of a descriptor it has finished
  * (the IN side always, the OUT side with auto write-back). A circular transfer is a ring of an even number of descriptors; the first
  * half finished is dmdma_event_half_complete, the second one dmdma_event_complete, and a finished half is given back to the GDMA.
- * get_remaining() has the granularity of a descriptor.
+ * get_remaining() of a receiving transfer is exact (the GDMA writes the length of what it put into a descriptor), of a sending one it
+ * has the granularity of a descriptor.
+ *
+ * The flow controller of the peripheral (dmdma_flow_controller_peripheral) is the EOF of a receiving peripheral: the peripheral ends
+ * the transfer before the buffer is full (the UHCI when the line of a UART goes idle, ...), the GDMA closes the descriptor it was
+ * filling and the transfer is complete (dmdma_event_complete); element_count is the size of the buffer and get_remaining() tells what
+ * of it is left. A sending transfer has no such end: -ENOTSUP.
  *
  * The interrupts of all the channels go to one line of the CLIC (ESP32P4_GDMA_LINE), which dmod-boot dispatches to
  * DMOD_IRQ_HANDLER(line).
@@ -43,6 +49,8 @@ typedef struct
     uint32_t            width;
     int                 peri;               /* PERI_SEL in use, -1 none */
     uint32_t            part;               /* the bytes of a descriptor (the last one takes the rest) */
+    uint32_t            bytes;              /* the bytes of the transfer */
+    bool                peripheral_eof;     /* the peripheral ends the transfer (a receiving one): its EOF completes it */
 } stream_t;
 
 static stream_t streams[ESP32P4_GDMA_CHANNELS];
@@ -237,12 +245,16 @@ dmod_dmdma_port_api_declaration(1.0, int, _stream_start_ex,
     stream_t *s = &streams[stream];
     if (!s->acquired)
         return -ENODEV;
-    if (options != NULL && (options->flow_controller != dmdma_flow_controller_dma || options->fifo_threshold != dmdma_fifo_direct ||
+    if (options != NULL && (options->fifo_threshold != dmdma_fifo_direct ||
                             options->source_burst != dmdma_burst_single || options->destination_burst != dmdma_burst_single))
         return -ENOTSUP;
 
     bool m2m = config->direction == dmdma_direction_memory_to_memory;
     bool m2p = config->direction == dmdma_direction_memory_to_peripheral;
+    /* the end by the peripheral: its EOF, of a receiving transfer only (the core has refused it for memory-to-memory and circular) */
+    bool peripheral_eof = options != NULL && options->flow_controller == dmdma_flow_controller_peripheral;
+    if (peripheral_eof && (m2p || m2m || config->circular))
+        return -ENOTSUP;
     uint32_t width = (uint32_t)config->source_width;
     if (config->element_count == 0U || config->source_width != config->destination_width)
         return -EINVAL;
@@ -307,6 +319,8 @@ dmod_dmdma_port_api_declaration(1.0, int, _stream_start_ex,
     s->circular = config->circular;
     s->direction = config->direction;
     s->width = width;
+    s->bytes = bytes;
+    s->peripheral_eof = peripheral_eof;
     if (s->tx != NULL)
         build_chain(s->tx, count, part, src, bytes, false, config->circular);
     if (s->rx != NULL)
@@ -366,11 +380,23 @@ dmod_dmdma_port_api_declaration(1.0, size_t, _stream_get_remaining, (dmdma_contr
     if (!valid(controller, stream))
         return 0U;
     const stream_t *s = &streams[stream];
-    const gdma_desc_t *chain = s->direction == dmdma_direction_memory_to_peripheral ? s->tx : s->rx;
+    bool receive = s->direction != dmdma_direction_memory_to_peripheral;
+    const gdma_desc_t *chain = receive ? s->rx : s->tx;
     uint32_t bytes = 0;
 
     if (chain == NULL || s->width == 0U)
         return 0U;
+    if (receive)
+    {
+        /* what the GDMA has put into the descriptors it has given back: their lengths (a descriptor closed by an EOF is shorter) */
+        uint32_t done = 0;
+        for (uint32_t i = 0; i < s->count; i++)
+        {
+            if (!(chain[i].dw0 & GDMA_DESC_OWNER))
+                done += (chain[i].dw0 >> 12) & 0xFFFU;
+        }
+        return (done < s->bytes ? s->bytes - done : 0U) / s->width;
+    }
     for (uint32_t i = 0; i < s->count; i++)
     {
         if (chain[i].dw0 & GDMA_DESC_OWNER)
@@ -438,7 +464,7 @@ static void gdma_irq(void)
                     rearm(chain, half, s->count, receive);
                 }
             }
-            else if (range_done(chain, 0, s->count))
+            else if (range_done(chain, 0, s->count) || (s->peripheral_eof && (in_st & GDMA_IN_INT_SUC_EOF)))
             {
                 event = dmdma_event_complete;
                 s->running = false;
